@@ -19,6 +19,7 @@ directly (autostart 3, cont, ICY metadata to META, the title on the card); a gro
 pause, the action button through JSON-RPC both ways; stop; strm t; switched off, the link goes.
 
 Needs a hassmic tree (HASSMIC, default ../echo-dot-assist) with `make host` done and its .venv: make test."""
+import re
 import asyncio, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -242,8 +243,11 @@ def scenario(lms):
         h = lms.helo or bytes(64); caps = h[36:].decode(errors="replace")
         mac = ":".join(f"{x:02x}" for x in h[2:8])
         check(h[0] == 12 and h[2] == 0x02, f"HELO: device 12, a locally administered id {mac}")
-        for c in ("Model=squeezelite", "AccuratePlayPoints=1", "MaxSampleRate=48000", ",flc", ",pcm", ",mp3", "ModelName=Echo (hassmic"):
+        for c in ("Model=squeezelite", "AccuratePlayPoints=1", "MaxSampleRate=48000", ",flc", ",pcm", ",mp3"):
             check(c in caps, f"  capabilities have {c}")
+        m = re.search(r"ModelName=([^,]*)", caps)
+        check(m and m.group(1).endswith(" (hassmic)") and "=" not in m.group(1),
+              f"  capabilities have ModelName=<the Echo's model> (hassmic), with no comma or '=' in it ({caps!r})")
 
         lms.send("setd", b"\0")
         check(fp.until(lambda: lms.names[-1:] == ["Echo Plug"]), f"setd 0 asked: the Echo's name ({lms.names})")
