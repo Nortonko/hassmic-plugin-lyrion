@@ -1,22 +1,16 @@
-# A hassmic plugin: one static program for the Echos (32-bit ARM, musl) in a package (.hmp), in C on the SDK's client
-# (src/, sdk/); and the same plugin in Rust (rust/), speaking the protocol from sdk/PROTOCOL.md, which is optional.
+# The Lyrion Music Server player for hassmic: one static program for the Echos (32-bit ARM, musl) in a package (.hmp),
+# in C on the SDK's client (src/, sdk/).
 #
 #   make                 build/<id>-<version>.hmp, signed with your author key (KEY): what a release publishes
 #   make key             your author key: secrets/author.key (never in git, keep it) and keys/author.pub
-#   make host            build/<id>-host and build/<id>-rs-host: both builds for the PC, for the test
-#   make test            both in hassmic's PC build (HASSMIC: a hassmic tree with its .venv; its host build is made
-#                        there when it is missing)
-#   make arm-smoke       the ARM programs under qemu-arm against a stand-in broker (tools/armsmoke.py)
-#   make rust            build/<id>-rs-<version>.hmp: the Rust build's package, the same author key
-#   make rust-unit       the Rust client's own tests, against hassmic's test vectors (sdk/vectors/)
-#   make tone            build/tone-<version>.hmp and build/tone-rs-<version>.hmp: the tone example (tone/, a music
-#                        source that plays a sine; its Rust build is rust/src/bin/tone.rs), the same author key
-#   make rustup          rustup into toolchain/ (git-ignored), its installer's published checksum checked
+#   make host            build/<id>-host: the plugin for the PC, for the test
+#   make test            the volume curve's unit test, and the plugin in hassmic's PC build against a stand-in Lyrion
+#                        (HASSMIC: a hassmic tree with its .venv; its host build is made there when it is missing)
+#   make arm-smoke       the ARM program under qemu-arm against a stand-in broker (tools/armsmoke.py)
 #   make index-check     the plugin index's checks on the package, its attestation, and the entry a pull request
 #                        there would add (INDEX: a checkout of hassmic-plugins; RELEASED=<the release's asset>)
 #   make release-test    the release's packing (tools/release.sh, as release.yml runs it) with a throwaway key
 #   make sync | drift    take the SDK from HASSMIC | say where sdk/ differs from it (tools/sync.sh)
-#   make rename ID=... NAME="..." [AUTHOR="..."] [SOURCE=https://...]    make the example yours (tools/rename.py)
 #   make clean
 #
 # The plugin's id, name and version are manifest.json's, and everything here reads them from there.
@@ -38,23 +32,8 @@ HDR := $(wildcard src/*.h) sdk/hassmic_plugin.h sdk/plugmsg.h
 # -static: no interpreter (hassmic refuses PT_INTERP).  -z noexecstack: without PT_GNU_STACK the kernel makes every
 # readable mapping executable, and hassmic refuses the file
 CFLAGS := -O2 -Wall -Wextra -static -Wl,-z,noexecstack -Isdk -Isrc
-LIBS :=
+LIBS := -lm -lpthread
 PKG := build/$(ID)-$(VERSION).hmp
-RSPKG := build/$(ID)-rs-$(VERSION).hmp
-# the tone example (tone/): its own manifest, id and version; the same SDK, key and toolchains
-tone = $(shell python3 -c 'import json; print(json.load(open("tone/manifest.json"))["$(1)"])')
-TONE := $(call tone,id)
-TONE_VERSION := $(call tone,version)
-TONE_PKG := build/$(TONE)-$(TONE_VERSION).hmp
-TONE_RSPKG := build/$(TONE)-rs-$(TONE_VERSION).hmp
-TONE_SRC := tone/main.c sdk/hmplugin.c
-
-# Rust: rustup's toolchain in toolchain/ when `make rustup` put it there, else cargo and rustup from PATH;
-# rust/rust-toolchain.toml names the version and the two targets, and rustup installs them on the first build
-TC := $(abspath toolchain)
-RUSTENV := $(if $(wildcard toolchain/cargo/bin/cargo),RUSTUP_HOME=$(TC)/rustup CARGO_HOME=$(TC)/cargo PATH=$(TC)/cargo/bin:$$PATH,)
-CARGO := $(RUSTENV) cargo
-RSSRC := $(wildcard rust/src/*.rs rust/src/bin/*.rs) rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml rust/.cargo/config.toml
 
 all: $(PKG)
 
@@ -77,84 +56,22 @@ $(PKG): build/$(ID) manifest.json build/LICENSE sdk/plugcheck.py
 	$(if $(wildcard $(KEY)),,$(error $(KEY): no author key (make key, or KEY=<file>)))
 	python3 sdk/plugcheck.py pack manifest.json build/$(ID) $(KEY) $@ --license build/LICENSE
 
-host: build/$(ID)-host build/$(ID)-rs-host build/$(ID)-rs.json build/$(TONE)-host build/$(TONE)-rs-host build/$(TONE)-rs.json
+host: build/$(ID)-host
 build/$(ID)-host: $(SRC) $(HDR)
 	@mkdir -p build
 	cc $(CFLAGS) $(SRC) $(LIBS) -o $@
 
-# ---- the tone example: a music source (audio.music), C on the SDK (tone/main.c) and Rust (rust/src/bin/tone.rs)
-
-build/$(TONE): $(TONE_SRC) sdk/hassmic_plugin.h sdk/plugmsg.h
+# the volume curve (src/volume.h) against Lyrion's own sums, every volume
+build/volume_test: tests/volume_test.c src/volume.h
 	@mkdir -p build
-	$(if $(PLUGIN_CC),,$(error no musl toolchain: install zig, or set PLUGIN_CC (for example a musl cross gcc)))
-	$(PLUGIN_CC) $(CFLAGS) -s $(TONE_SRC) -lm -o $@
-	python3 sdk/plugcheck.py elf $@
-
-build/$(TONE)-host: $(TONE_SRC) sdk/hassmic_plugin.h sdk/plugmsg.h
-	@mkdir -p build
-	cc $(CFLAGS) $(TONE_SRC) -lm -o $@
-
-$(TONE_PKG): build/$(TONE) tone/manifest.json build/LICENSE sdk/plugcheck.py
-	$(if $(wildcard $(KEY)),,$(error $(KEY): no author key (make key, or KEY=<file>)))
-	python3 sdk/plugcheck.py pack tone/manifest.json build/$(TONE) $(KEY) $@ --license build/LICENSE
-
-build/$(TONE)-rs.json: tone/manifest.json tools/rsmanifest.py
-	@mkdir -p build
-	python3 tools/rsmanifest.py tone/manifest.json $@
-
-build/$(TONE)-rs: build/$(ID)-rs
-	cp rust/target/armv7-unknown-linux-musleabihf/release/tone $@
-	python3 sdk/plugcheck.py elf $@
-
-build/$(TONE)-rs-host: build/$(ID)-rs-host
-	cp rust/target/x86_64-unknown-linux-musl/release/tone $@
-
-$(TONE_RSPKG): build/$(TONE)-rs build/$(TONE)-rs.json LICENSE sdk/plugcheck.py
-	$(if $(wildcard $(KEY)),,$(error $(KEY): no author key (make key, or KEY=<file>)))
-	python3 sdk/plugcheck.py pack build/$(TONE)-rs.json build/$(TONE)-rs $(KEY) $@ --license LICENSE
-
-tone: $(TONE_PKG) $(TONE_RSPKG)
-
-# ---- Rust (optional)
-
-# the Rust build's manifest: manifest.json with the id <id>-rs and its own name (an Echo may have both builds)
-build/$(ID)-rs.json: manifest.json tools/rsmanifest.py
-	@mkdir -p build
-	python3 tools/rsmanifest.py manifest.json $@
-
-# (cargo builds both programs of the crate, the example's `plugin` and the tone's `tone`: build/tone-rs takes its)
-build/$(ID)-rs: $(RSSRC)
-	@mkdir -p build
-	cd rust && $(CARGO) build --release --locked --target armv7-unknown-linux-musleabihf
-	cp rust/target/armv7-unknown-linux-musleabihf/release/plugin $@
-	python3 sdk/plugcheck.py elf $@
-
-$(RSPKG): build/$(ID)-rs build/$(ID)-rs.json LICENSE sdk/plugcheck.py
-	$(if $(wildcard $(KEY)),,$(error $(KEY): no author key (make key, or KEY=<file>)))
-	python3 sdk/plugcheck.py pack build/$(ID)-rs.json build/$(ID)-rs $(KEY) $@ --license LICENSE
-
-rust: $(RSPKG)
-
-build/$(ID)-rs-host: $(RSSRC)
-	@mkdir -p build
-	cd rust && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
-	cp rust/target/x86_64-unknown-linux-musl/release/plugin $@
-
-rust-unit:
-	cd rust && $(CARGO) test --locked --target x86_64-unknown-linux-musl
-
-rustup:
-	tools/rustup.sh
+	cc -O2 -Wall -Wextra -Isrc tests/volume_test.c -lm -o $@
 
 # ---- tests
 
 QEMU_ARM ?= $(or $(shell command -v qemu-arm 2>/dev/null),$(wildcard $(HASSMIC)/toolchain/qemu-arm))
-arm-smoke: build/$(ID) build/$(ID)-rs build/$(TONE) build/$(TONE)-rs
+arm-smoke: build/$(ID)
 	$(if $(QEMU_ARM),,$(error no qemu-arm: install it (qemu-user), or set QEMU_ARM))
 	python3 tools/armsmoke.py $(QEMU_ARM) build/$(ID) $(ID)
-	python3 tools/armsmoke.py $(QEMU_ARM) build/$(ID)-rs $(ID)-rs
-	python3 tools/armsmoke_tone.py $(QEMU_ARM) build/$(TONE) $(TONE)
-	python3 tools/armsmoke_tone.py $(QEMU_ARM) build/$(TONE)-rs $(TONE)-rs
 
 # hassmic's PC build is made in its own tree when it is missing (it needs libopus and libcurl there, and `uv sync`
 # for its .venv: its DEVELOPMENT.md).  Without what was given on this command line: make hands a sub-make every
@@ -170,7 +87,8 @@ hassmic-pc: MAKEOVERRIDES :=
 hassmic-pc:
 	$(if $(filter-out $(wildcard $(HASSMIC_PC)),$(HASSMIC_PC)),env $(addprefix -u ,$(CMDLINE_VARS)) $(MAKE) -C $(HASSMIC) build/hassmic-host build/plugrun-host,@:)
 
-test: host hassmic-pc
+test: host build/volume_test hassmic-pc
+	build/volume_test
 	python3 tools/makefile_test.py
 	python3 tools/indexcheck_test.py
 	HASSMIC=$(abspath $(HASSMIC)) $(HASSMIC)/.venv/bin/python test.py
@@ -200,12 +118,7 @@ sync:
 drift:
 	tools/sync.sh --check $(HASSMIC)
 
-# (ID given on the command line overrides the manifest's for this run: it is the new one here)
-rename:
-	$(if $(and $(filter command line,$(origin ID)),$(NAME)),,$(error make rename ID=<new id> NAME="<new name>" [AUTHOR="..."] [SOURCE=https://...]))
-	python3 tools/rename.py --id "$(ID)" --name "$(NAME)" $(if $(AUTHOR),--author "$(AUTHOR)") $(if $(SOURCE),--source "$(SOURCE)")
-
 clean:
-	rm -rf build rust/target
+	rm -rf build
 
-.PHONY: all host tone rust rust-unit rustup arm-smoke hassmic-pc test index-check release-test key sync drift rename clean
+.PHONY: all host arm-smoke hassmic-pc test index-check release-test key sync drift clean

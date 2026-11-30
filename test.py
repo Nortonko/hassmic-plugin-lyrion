@@ -1,32 +1,25 @@
 #!/usr/bin/env python3
-"""The example plugin on the PC, in hassmic's own PC build: the C build (build/<id>-host) and the Rust one
-(build/<id>-rs-host, id <id>-rs), each built for the PC as for an Echo (static: make host), packed with this
-repository's package tool as a sideload (no listing: as "Install from file" takes it) and installed with the action
-button into hassmic's build/hassmic-host under its build/plugrun-host.  This script is the settings page and the
-server the plugin greets.
+"""The Lyrion player on the PC, in hassmic's own PC build: the plugin built for the PC as for an Echo (static: make
+host), packed as a sideload and installed with the action button into hassmic's build/hassmic-host under its
+build/plugrun-host.  This script is the settings page, and a stand-in Lyrion Music Server: its discovery (UDP 3483), the
+control link (TCP 3483), its web port (HTTP 9000: the streams it writes requests for, and JSON-RPC), and a radio
+station on the internet that Lyrion has the player fetch directly.  The messages and their order are what a real
+Lyrion 9.2.0 sent to this player's code (hassmic's lyrion.c, 2026-11-17).
 
-The server is another host behind a veth pair, in a network namespace of its own (hassmic's tests/peerhost.py, made
-by its tests/run.py netns(peer=True)): 10.250.0.2, on the Echo's "LAN".  Its sockets are made there and handed to
-this script (run.other_socket).  Run alone, the script starts itself in such a namespace (unshare -rn), and removes
-the other host's socket and its folder at the end.
+The hosts are hassmic's tests/peerhost.py, behind a veth pair in a network namespace of their own (tests/run.py
+netns(peer=True)): Lyrion at 10.250.0.2, the station at 198.51.100.7.  Run alone, the script starts itself in such a
+namespace (unshare -rn).
 
-Each build: the install dialog's lines (storage, the server rows, the buttons), the button; it runs and sends nothing until a
-server is entered; the settings reach it (the greeting's text, the interval, the protocol switched to TCP without a
-restart); the action button held a second (SIGURG, as buttons.c tells hassmic) greets at once (the capability
-`button`); the start counter in storage across the plugin's restarts and across hassmic's own; the stop callback
-keeping the greeting count when the owner switches it off and when hassmic ends in order (SIGTERM), and not when
-hassmic is killed (SIGKILL: the plugin is killed then, and goes on from the last count it kept).  The C build also: what hassmic does with more than 50 log lines a
-minute (the "verbose" switch at one greeting a second; a minute or two).
+What it checks: the install's lines and the button; no server entered: the search finds Lyrion and proposes it, the
+owner's click takes it and the plugin starts again; HELO (device 12, the capabilities, a MAC of the Echo's node); the
+name, and a rename kept; the link's first volume answered with the Echo's, Lyrion's next one the Echo's once it stays,
+a fade that leaves the Echo's volume alone; PCM, then FLAC behind it with no gap (STMc, RESP, STMs, STMd, DSCO, STMt,
+STMu); FLAC from the middle of a file; a 48 kHz WAV by its header (a new stream at that rate); a station fetched
+directly (autostart 3, cont, ICY metadata to META, the title on the card); a group's start at a time (STMl, strm u);
+pause, the action button through JSON-RPC both ways; stop; strm t; switched off, the link goes.
 
-The tone example (tone/, both builds: build/tone-host, build/tone-rs-host): its install line, the button; it plays on
-the Echo's music path (hassmic's PC build writes what a music plugin plays into a file, HASSMIC_PLUG_MUSIC): a sine
-at the frequency it is set to, followed when the owner changes it; the action button pauses it (nothing more plays)
-and resumes it; switched off, it stops.
-
-Needs a hassmic tree (HASSMIC, default ../echo-dot-assist) with `make host` done and its .venv; run with that .venv's
-python (make test).  The ports are fixed: one run at a time.  When you change what the example does, change this
-test with it: it is the example's, not hassmic's."""
-import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+Needs a hassmic tree (HASSMIC, default ../echo-dot-assist) with `make host` done and its .venv: make test."""
+import asyncio, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.environ.get("HASSMIC") or os.path.join(HERE, "..", "echo-dot-assist"))
@@ -34,298 +27,343 @@ for f in ("hassmic-host", "plugrun-host"):
     if not os.path.exists(os.path.join(ROOT, "build", f)):
         sys.exit(f"no hassmic PC build in {ROOT} (build/{f}): set HASSMIC to a hassmic tree and run `make host` there")
 sys.path.insert(0, os.path.join(HERE, "sdk"))
-import plugcheck                                # this repository's copy: hassmic's helpers then use it too
+import plugcheck
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from webclient import wait_port, Browser
-import fake_plugins as fp                       # hassmic's helpers for plugin tests (start, upload, post, until)
-import run                                      # the other host: netns(peer=True), other_socket
+import fake_plugins as fp
+import run
+import numpy as np
+from aiohttp import web
+
 check = fp.check
 ID = json.load(open(os.path.join(HERE, "manifest.json")))["id"]
-TONE = json.load(open(os.path.join(HERE, "tone", "manifest.json")))["id"]
-LAN = "10.250.0.2"
-PORT = 15555                                    # the port row, as the owner enters it
-GREETING = re.compile(r"^(.*) from (\S+) \(start (\d+), greeting (\d+)\)$")
+LAN, OUT = "10.250.0.2", "198.51.100.7"
+RATE = 44100
 
 
 def reachable():
-    """the other host is there (hassmic's tests/run.py netns(peer=True), tests/peerhost.py)"""
     return bool(os.environ.get("HASSMIC_PEER_SOCK")) and os.path.exists(os.environ["HASSMIC_PEER_SOCK"])
 
 
-class Server:
-    """the server the plugin greets: UDP datagrams and TCP lines, each kept as (protocol, text)"""
-    def __init__(self, host):
-        self.got, self.lk = [], threading.Lock()
-        self.u = run.other_socket("udp", host, PORT)
-        self.t = run.other_socket("tcp", host, PORT, 4)
-        threading.Thread(target=self.udp, daemon=True).start()
-        threading.Thread(target=self.accept, daemon=True).start()
+# ---------------------------------------------------------------- audio to stream
 
-    def udp(self):
+def tone(freq, secs, rate=RATE, amp=8000):
+    k = np.arange(int(secs * rate))
+    return np.repeat((amp * np.sin(2 * np.pi * freq * k / rate)).astype("<i2"), 2).reshape(-1, 2)
+
+def crc8(b):
+    c = 0
+    for x in b:
+        c ^= x
+        for _ in range(8): c = ((c << 1) ^ 0x07) & 0xff if c & 0x80 else (c << 1) & 0xff
+    return c
+
+def crc16(b):
+    c = 0
+    for x in b:
+        c ^= x << 8
+        for _ in range(8): c = ((c << 1) ^ 0x8005) & 0xffff if c & 0x8000 else (c << 1) & 0xffff
+    return c
+
+def utf8_num(n):
+    if n < 0x80: return bytes([n])
+    if n < 0x800: return bytes([0xc0 | n >> 6, 0x80 | n & 0x3f])
+    return bytes([0xe0 | n >> 12, 0x80 | (n >> 6) & 0x3f, 0x80 | n & 0x3f])
+
+def flac(pcm, block=4096, rate=RATE):
+    """FLAC of VERBATIM subframes: its header, and its frames apart (a seek starts at one)"""
+    n = len(pcm)
+    si = struct.pack(">HH", block, block) + b"\0" * 6 + struct.pack(">Q", rate << 44 | 1 << 41 | 15 << 36 | n) + b"\0" * 16
+    frames = []
+    for i, at in enumerate(range(0, n, block)):
+        blk = pcm[at:at + block]
+        h = bytes([0xff, 0xf8, 0x79, 0x18]) + utf8_num(i) + struct.pack(">H", len(blk) - 1)
+        h += bytes([crc8(h)])
+        f = h + b"".join(b"\x02" + blk[:, c].astype(">i2").tobytes() for c in range(2))
+        frames.append(f + struct.pack(">H", crc16(f)))
+    return b"fLaC" + bytes([0x80, 0, 0, 34]) + si, frames
+
+def wav(pcm, rate):
+    d = pcm.astype("<i2").tobytes()
+    return b"RIFF" + struct.pack("<I", 36 + len(d)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 4, 4, 16) + b"data" + struct.pack("<I", len(d)) + d
+
+def icy(pcm_bytes, metaint, title):
+    """a station's body: every METAINT bytes of audio, a length byte and the metadata"""
+    meta = f"StreamTitle='{title}';".encode(); meta += b"\0" * (-len(meta) % 16)
+    out = b""
+    for at in range(0, len(pcm_bytes), metaint):
+        out += pcm_bytes[at:at + metaint]
+        if at + metaint <= len(pcm_bytes): out += (bytes([len(meta) // 16]) + meta) if at == 0 else b"\0"
+    return out
+
+# Lyrion's sums (Slim::Player::SqueezePlay, Squeezebox2): what audg carries for a volume
+VOLUME_MAP = [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 13, 14, 15, 16, 16, 17, 18, 19, 20, 22, 23, 24,
+              25, 26, 27, 28, 29, 30, 32, 33, 34, 35, 37, 38, 39, 40, 42, 43, 44, 46, 47, 48, 50, 51, 53, 54, 56, 57, 59, 60, 61,
+              63, 65, 66, 68, 69, 71, 72, 74, 75, 77, 79, 80, 82, 84, 85, 87, 89, 90, 92, 94, 96, 97, 99, 101, 103, 104, 106,
+              108, 110, 112, 113, 115, 117, 119, 121, 123, 125, 127, 128]
+def gain16(v):
+    if v <= 0: return 0
+    db = (v - 100) * 37 / 75 if v > 25 else v * 37 / 25 - 74
+    m = 10 ** (db / 20)
+    return int(m * 256 + 0.5) * 256 if -30 <= db <= 0 else int(m * 65536 + 0.5)
+
+
+# ---------------------------------------------------------------- the stand-in Lyrion, on a thread of its own
+
+class Lyrion:
+    def __init__(self):
+        self.lk = threading.Lock(); self.events = []; self.rpcs = []; self.names = []; self.resp = []; self.meta = []
+        self.helo = None; self.w = None; self.links = 0; self.closed = 0; self.streams = {}; self.asked = 0
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        asyncio.run_coroutine_threadsafe(self.setup(), self.loop).result(10)
+
+    async def setup(self):
+        loop = asyncio.get_running_loop()
+        lyrion = self
+        class Disc(asyncio.DatagramProtocol):
+            def connection_made(self, t): self.t = t
+            def datagram_received(self, d, addr):
+                if not d.startswith(b"e"): return
+                lyrion.asked += 1
+                tlv = lambda t, v: t + bytes([len(v)]) + v
+                self.t.sendto(b"E" + tlv(b"NAME", b"fake-lms") + tlv(b"IPAD", LAN.encode()) + tlv(b"JSON", b"9000") + tlv(b"VERS", b"9.2.0"), addr)
+        await loop.create_datagram_endpoint(Disc, sock=run.other_socket("udp", "0.0.0.0", 3483))
+        await asyncio.start_server(self.client, sock=run.other_socket("tcp", LAN, 3483, 4))
+        for host, port in ((LAN, 9000), (OUT, 8000)):
+            app = web.Application(); app.router.add_get("/stream", self.http_stream); app.router.add_post("/jsonrpc.js", self.http_rpc)
+            r = web.AppRunner(app); await r.setup(); await web.SockSite(r, run.other_socket("tcp", host, port, 8)).start()
+
+    async def client(self, r, w):
+        with self.lk: self.w = w; self.links += 1
+        try:
+            while True:
+                h = await r.readexactly(8)
+                op, n = h[:4].decode(), struct.unpack(">I", h[4:])[0]
+                d = await r.readexactly(n)
+                with self.lk:
+                    if op == "HELO": self.helo = d
+                    elif op == "STAT": self.events.append((d[:4].decode(), d, time.monotonic()))
+                    elif op == "SETD": self.names.append(d[1:].rstrip(b"\0").decode())
+                    elif op == "RESP": self.resp.append(d.decode(errors="replace"))
+                    elif op == "META": self.meta.append(d.decode(errors="replace"))
+                    elif op == "DSCO": self.events.append(("DSCO", d, time.monotonic()))
+        except (asyncio.IncompleteReadError, ConnectionError): pass
+        with self.lk: self.closed += 1
+
+    async def http_stream(self, req):
+        body, headers = self.streams[req.query["t"]]
+        resp = web.StreamResponse(headers=headers); await resp.prepare(req)
+        for at in range(0, len(body), 65536): await resp.write(body[at:at + 65536])
+        return resp
+
+    async def http_rpc(self, req):
+        with self.lk: self.rpcs.append(json.loads(await req.text())["params"])
+        return web.json_response({"result": {}})
+
+    def send(self, op, payload=b""):
+        m = op.encode() + payload
+        self.loop.call_soon_threadsafe(self.w.write, struct.pack(">H", len(m)) + m)
+
+    def strm(self, cmd, autostart=b"1", fmt=b"p", size=b"1", rate=b"3", ch=b"2", endian=b"1", arg=0, path=b"", host=None, port=9000, out_threshold=1):
+        req = b"GET " + path + b" HTTP/1.0\r\n\r\n" if path else b""
+        ip = bytes(map(int, host.split("."))) if host else b"\0\0\0\0"
+        self.send("strm", cmd + autostart + fmt + size + rate + ch + endian + bytes([1, 0, 0, 0, 0, out_threshold, 0])
+                  + struct.pack(">IH", arg, port if path else 0) + ip + req)
+
+    def audg(self, v):
+        g = gain16(v)
+        self.send("audg", struct.pack(">IIBBII", VOLUME_MAP[v], VOLUME_MAP[v], 1, 255, g, g))
+
+    def wait(self, name, after=0, secs=6.0):
+        t0 = time.monotonic()
         while True:
-            d, _ = self.u.recvfrom(4096)
-            with self.lk: self.got.append(("udp", d.decode(errors="replace")))
+            with self.lk:
+                for i in range(after, len(self.events)):
+                    if self.events[i][0] == name: return i
+            if time.monotonic() - t0 > secs: return None
+            time.sleep(0.03)
 
-    def accept(self):
-        while True:
-            c, _ = self.t.accept()
-            threading.Thread(target=self.lines, args=(c,), daemon=True).start()
-
-    def lines(self, c):
-        f = c.makefile("rb")
-        for line in f:
-            with self.lk: self.got.append(("tcp", line.decode(errors="replace").rstrip("\n")))
-
-    def greetings(self, n0=0, how=None):
-        """the greetings since the N0'th, as (protocol, text, node, start, number)"""
-        with self.lk: got = self.got[n0:]
-        out = []
-        for k, t in got:
-            m = GREETING.match(t)
-            if m and (how is None or k == how): out.append((k, m.group(1), m.group(2), int(m.group(3)), int(m.group(4))))
-        return out
+    def n(self):
+        with self.lk: return len(self.events)
 
 
-def scenario(pid, program, manifest, srv, log_rate):
+def stat_fields(d):
+    return struct.unpack(">I", d[25:29])[0], struct.unpack(">I", d[43:47])[0]
+
+def played(path):
+    pcm = np.frombuffer(open(path, "rb").read(), dtype="<i2") if os.path.exists(path) else np.zeros(0, "<i2")
+    return pcm[: len(pcm) // 2 * 2].reshape(-1, 2)[:, 0].astype(float)
+
+def freq_at(x, at, rate=RATE):
+    seg = x[at:at + rate // 4]
+    return int(np.argmax(np.abs(np.fft.rfft(seg * np.hanning(len(seg))))) * rate / len(seg)) if len(seg) == rate // 4 else 0
+
+def music_span(x, level=100):
+    nz = np.flatnonzero(np.abs(x) > level)
+    return x[nz[0]:nz[-1] + 1] if len(nz) else x[:0]
+
+
+def scenario(lms):
     top = tempfile.mkdtemp(); state = os.path.join(top, "state"); os.mkdir(state); log = os.path.join(top, "log")
-    for k in ("author", "index"):              # (hassmic's helper names an index key's file: one that lists nothing here)
-        plugcheck.otatool.keygen(os.path.join(top, k + ".key"), os.path.join(top, k + ".pub"))
-    pkg = os.path.join(top, "pkg.hmp")
-    plugcheck.pack(manifest, program, os.path.join(top, "author.key"), pkg, license_=f"{HERE}/LICENSE", arch="x86_64")
-    # (community plugins on, as the owner switches them on an Echo's page, a setting as any since hassmic 00d492a: a
-    # plugin from a file is not official, and since hassmic 3326cd4 none such is installed or runs while they are off)
-    open(os.path.join(state, "config"), "w").write("plugins=on\nplugins_community=on\n")
-    store = os.path.join(state, "plugins", pid, "storage")
-    stored = lambda k: (open(os.path.join(store, k)).read() if os.path.exists(os.path.join(store, k)) else None)
-    own = f"plugin {pid}: "
-    plog = lambda: [l.split(own, 1)[1] for l in open(log, errors="replace").read().splitlines() if own in l]
-    def says(text, n0=0, secs=15): return fp.until(lambda: any(text in l for l in plog()[n0:]), secs)
-    state_of = lambda: (fp.plug(b, pid) or {}).get("state")
-    def set_(k, v):
-        st, r = fp.post(b, f"/api/plugins/{pid}/set", f"{k}={v}")
-        check(st == 200, f"{pid}: the owner sets {k}: {st} {r}")
-    proc = fp.start(state, log)
-    try:
-        wait_port(fp.PORT, fp.WEB)
-        b = Browser(fp.WEB)
-        check(b.login_with_button(proc), f"{pid}: logged in with the button")
-
-        # ---- the install: what the owner reads, then the action button
-        st, r = fp.upload(b, open(pkg, "rb").read())
-        lines = [c["line"] for c in r.get("caps", [])]
-        check(st == 200 and r.get("tier") == "sideload" and r.get("button") is True,
-              f"{pid}: the package checks, a sideload (no listing), waits for the button: {st} {r.get('tier')} {r.get('error')}")
-        check("Keeps up to 1 kB of its own data on this Echo" in lines
-              and any('"Server" (UDP, the port you enter in "Port")' in l and '(TCP, the port you enter in "Port")' in l for l in lines)
-              and "Hears presses of this Echo's buttons, as Home Assistant's \"Button\" does" in lines,
-              f"{pid}: one line per capability, with its parameters: {lines}")
-        fp.post(b, "/api/plugins/install"); proc.send_signal(signal.SIGUSR2)      # (SIGUSR2: the action button)
-        installed = fp.until(lambda: (fp.plug(b, pid) or {}).get("accepted"), 15)
-        check(installed, f"{pid}: installed with the button")
-        if not installed: return
-        check(fp.until(lambda: state_of() == "running", 20), f"{pid}: it runs")
-        check(says("started 1 time, 0 greetings sent before; no server entered yet"), f"{pid}: its first start, in its log: {plog()[-2:]}")
-        time.sleep(2)
-        check(not srv.greetings(), f"{pid}: nothing sent while no server is entered")
-        node = (re.search(r"^name: .* \(node (\S+)\)$", open(log).read(), re.M) or [None, "?"])[1]
-
-        # ---- the settings: the server's rows restart it; the greeting and the interval reach it
-        n0 = len(srv.got)
-        set_("greeting", "hi there"); set_("interval", "1"); set_("port", PORT); set_("server", LAN)
-        check(fp.until(lambda: len(srv.greetings(n0)) >= 3, 20), f"{pid}: greetings arrive at the server it was given, one a second: {srv.got[n0:][-3:]}")
-        g = srv.greetings(n0)
-        check(g and all(x[0] == "udp" and x[1] == "hi there" and x[2] == node for x in g),
-              f"{pid}: over UDP, with the owner's greeting and the Echo's node ({node}): {g[:2]}")
-        starts = g[-1][3] if g else 0
-        check(starts >= 2 and stored("starts") == str(starts),
-              f"{pid}: started again when the server's rows changed, the start counted in storage: {starts}, stored {stored('starts')}")
-        check(says("connected to the server (UDP)"), f"{pid}: says once that it connected")
-
-        # ---- the protocol: not a row of net.server's, so no restart; the plugin follows it itself
-        pids = fp.plugin_pids(state)
-        n0 = len(srv.got)
-        set_("protocol", "TCP")
-        check(fp.until(lambda: len(srv.greetings(n0, "tcp")) >= 2, 15), f"{pid}: switched to TCP: lines arrive on a connection")
-        t = srv.greetings(n0, "tcp")
-        check(fp.plugin_pids(state) == pids and t and t[-1][3] == starts, f"{pid}: the same process, the same start ({starts})")
-
-        # ---- the action button held a second (`button`): a greeting at once.  An hour between greetings first (a
-        # changed interval greets at once too: that one is waited out), then the hold
-        set_("interval", "3600"); time.sleep(2.5)
-        n0 = len(srv.got); time.sleep(2)
-        check(not srv.greetings(n0), f"{pid}: an hour between greetings: none for two seconds")
-        l0 = len(plog()); proc.send_signal(signal.SIGURG)
-        check(fp.until(lambda: srv.greetings(n0), 5) and says("the action button held: greeting now", l0),
-              f"{pid}: the action button held a second: a greeting at once, and its log says why: {srv.got[n0:]} {plog()[l0:]}")
-        set_("interval", "1")
-
-        # ---- switched off: the stop callback keeps the greeting count
-        fp.post(b, f"/api/plugins/{pid}/enable", "off")
-        check(fp.until(lambda: state_of() == "stopped"), f"{pid}: switched off")
-        time.sleep(0.5)
-        last = max(x[4] for x in srv.greetings())
-        check(stored("sent") == str(last), f"{pid}: its stop kept the count: stored {stored('sent')}, the server's last greeting {last}")
-        n0 = len(srv.got)
-        fp.post(b, f"/api/plugins/{pid}/enable", "on")
-        check(fp.until(lambda: srv.greetings(n0), 20), f"{pid}: switched on again: it greets")
-        g = srv.greetings(n0)
-        check(g and g[0][3] == starts + 1 and g[0][4] == last + 1 and g[0][0] == "tcp",
-              f"{pid}: the next start ({starts + 1}), the count going on from what was kept ({last + 1}), still TCP: {g[:1]}")
-
-        # ---- hassmic ends in order (SIGTERM, which the Echo's own restarts send first): STOP, and the stop keeps the count
-        time.sleep(1.5)
-        proc.terminate(); proc.wait(10)
-        check(fp.until(lambda: not fp.plugin_pids(state), 10), f"{pid}: hassmic ended, and the plugin with it")
-        last = max(x[4] for x in srv.greetings())
-        check(stored("sent") == str(last), f"{pid}: hassmic ended by SIGTERM: its stop kept the count: stored {stored('sent')}, the server's last greeting {last}")
-        n0 = len(srv.got)
-        proc = fp.start(state, log)
-        wait_port(fp.PORT, fp.WEB)
-        check(fp.until(lambda: srv.greetings(n0), 30), f"{pid}: hassmic started again: so is the plugin")
-        g = srv.greetings(n0)
-        check(g and g[0][3] == starts + 2 and g[0][4] == last + 1,
-              f"{pid}: its start counted across hassmic's restart ({starts + 2}), the count from storage ({last + 1}): {g[:1]}")
-
-        # ---- hassmic killed (SIGKILL: as Android's own stop of the service, a crash, a power cut): no stop, and the
-        # plugin goes on from what storage has
-        check(fp.until(lambda: max(x[4] for x in srv.greetings()) >= last + 2, 10), f"{pid}: (greets on)")
-        kept = int(stored("sent") or 0)
-        proc.kill(); proc.wait(10)
-        check(fp.until(lambda: not fp.plugin_pids(state), 10), f"{pid}: hassmic killed, and the plugin with it (the launcher ends it)")
-        sent = max(x[4] for x in srv.greetings())
-        check(int(stored("sent") or 0) == kept and kept < sent, f"{pid}: no stop callback then: the count as it was last kept ({kept}), not the last greeting ({sent})")
-        n0 = len(srv.got)
-        proc = fp.start(state, log)
-        wait_port(fp.PORT, fp.WEB)
-        check(fp.until(lambda: srv.greetings(n0), 30), f"{pid}: hassmic started again: so is the plugin")
-        g = srv.greetings(n0)
-        check(g and g[0][3] == starts + 3 and g[0][4] == kept + 1,
-              f"{pid}: its start counted ({starts + 3}), the count from storage ({kept + 1}): {g[:1]}")
-
-        # ---- hassmic's log keeps 50 lines a minute of a plugin and counts the rest
-        if log_rate:
-            n0, g0 = len(plog()), len(srv.got)
-            set_("verbose", "1")                # one line a greeting, a greeting a second: 60 a minute
-            said = re.compile(r"^\((\d+) more lines in that minute, not kept\)$")
-            check(fp.until(lambda: any(said.match(l) for l in plog()[n0:]), 150),
-                  f"{pid}: past 50 lines in a minute hassmic keeps none, and says how many it dropped: {plog()[-1:]}")
-            kept_lines = sum(1 for l in plog()[n0:] if l.startswith("greeted the server: "))
-            sent = len(srv.greetings(g0))
-            check(kept_lines < sent, f"{pid}: {sent} greetings sent, {kept_lines} of the lines saying so in the log")
-            set_("verbose", "0")
-        check(proc.poll() is None, f"{pid}: hassmic still runs")
-    finally:
-        proc.terminate()
-        try: proc.wait(5)
-        except subprocess.TimeoutExpired: proc.kill()
-        leftovers(state)
-    if check.failed:
-        print("---- log"); print(open(log, errors="replace").read()[-6000:])
-    shutil.rmtree(top)                          # (this run's folder by its own path: its state, log and keys)
-
-
-def pitch(path, secs=1.0, rate=48000):
-    """the frequency of the last SECS of what the plugin stream played (stereo s16 at RATE), by rising zero crossings"""
-    import struct
-    want = int(secs * rate) * 4
-    with open(path, "rb") as f:
-        f.seek(0, 2); size = f.tell(); f.seek(max(0, size - want) // 4 * 4); d = f.read()
-    left = struct.unpack(f"<{len(d) // 4 * 2}h", d[:len(d) // 4 * 4])[0::2]
-    return sum(1 for a, c in zip(left, left[1:]) if a < 0 <= c) / max(1e-9, len(left) / rate)
-
-
-def tone_scenario(pid, program, manifest):
-    """the tone example: a music source (audio.music)"""
-    top = tempfile.mkdtemp(); state = os.path.join(top, "state"); os.mkdir(state); log = os.path.join(top, "log")
-    for k in ("author", "index"):
-        plugcheck.otatool.keygen(os.path.join(top, k + ".key"), os.path.join(top, k + ".pub"))
+    for k in ("author", "index"): plugcheck.otatool.keygen(os.path.join(top, k + ".key"), os.path.join(top, k + ".pub"))
     pkg = os.path.join(top, "pkg.hmp"); music = os.path.join(state, "plug.raw")
-    plugcheck.pack(manifest, program, os.path.join(top, "author.key"), pkg, license_=f"{HERE}/LICENSE", arch="x86_64")
-    # (community plugins on, as the owner switches them on an Echo's page, a setting as any since hassmic 00d492a: a
-    # plugin from a file is not official, and since hassmic 3326cd4 none such is installed or runs while they are off)
+    plugcheck.pack(f"{HERE}/manifest.json", f"{HERE}/build/{ID}-host", os.path.join(top, "author.key"), pkg, license_=f"{HERE}/LICENSE", arch="x86_64")
     open(os.path.join(state, "config"), "w").write("plugins=on\nplugins_community=on\n")
-    own = f"plugin {pid}: "
+    own = f"plugin {ID}: "
     plog = lambda: [l.split(own, 1)[1] for l in open(log, errors="replace").read().splitlines() if own in l]
     def says(text, n0=0, secs=15): return fp.until(lambda: any(text in l for l in plog()[n0:]), secs)
-    grows = lambda: (lambda n: fp.until(lambda: os.path.exists(music) and os.path.getsize(music) > n + 48000, 3))(os.path.getsize(music) if os.path.exists(music) else 0)
     proc = fp.start(state, log, env={"HASSMIC_PLUG_MUSIC": music})
     try:
         wait_port(fp.PORT, fp.WEB)
         b = Browser(fp.WEB)
-        check(b.login_with_button(proc), f"{pid}: logged in with the button")
+        check(b.login_with_button(proc), "logged in with the button")
         st, r = fp.upload(b, open(pkg, "rb").read())
         lines = [c["line"] for c in r.get("caps", [])]
-        check(st == 200 and r.get("button") is True and lines == ["Plays sound on this Echo's speaker, whenever it likes"],
-              f"{pid}: one line, audio.music's, and the button: {st} {lines} {r.get('error')}")
+        check(st == 200 and r.get("button") is True, f"the package checks and waits for the button: {st} {r.get('error')}")
+        print("     the install's lines:\n       " + "\n       ".join(lines))
+        check(any("speaker" in l for l in lines) and any("volume" in l.lower() for l in lines) and any("internet" in l for l in lines)
+              and any("3483" in l for l in lines), "  one line per capability: the speaker, the volume, the internet, the server's ports")
         fp.post(b, "/api/plugins/install"); proc.send_signal(signal.SIGUSR2)
-        check(fp.until(lambda: (fp.plug(b, pid) or {}).get("state") == "running", 20), f"{pid}: installed with the button, it runs")
-        check(says("a tone of 440 Hz at -20 dB") and says("playing"), f"{pid}: its settings, then playing: {plog()[-3:]}")
-        check(fp.until(lambda: os.path.exists(music) and os.path.getsize(music) > 4 * 48000, 10), f"{pid}: what it writes plays (hassmic's plugin stream)")
-        f = pitch(music)
-        check(430 < f < 450, f"{pid}: a sine of 440 Hz: {f:.0f} Hz")
-        check((fp.plug(b, pid) or {}).get("music") == "playing", f"{pid}: its card says it plays")
-        st, r = fp.post(b, f"/api/plugins/{pid}/set", "frequency=1000")
-        check(st == 200 and says("a tone of 1000 Hz at -20 dB"), f"{pid}: the owner changes the frequency: it reaches it")
-        time.sleep(1.5)
-        f = pitch(music)
-        check(980 < f < 1020, f"{pid}: and it plays it: {f:.0f} Hz")
-        # the action button: pause, and nothing more plays; again: playing
-        n0 = len(plog()); proc.send_signal(signal.SIGUSR2)
-        check(says("asked to pause by the action button", n0) and says("paused", n0), f"{pid}: the action button pauses it: {plog()[n0:]}")
-        time.sleep(0.5); n = os.path.getsize(music); time.sleep(1)
-        check(os.path.getsize(music) - n < 4800, f"{pid}: nothing more plays while it is paused")
-        n0 = len(plog()); proc.send_signal(signal.SIGUSR2)
-        check(says("asked to resume by the action button", n0) and says("playing", n0) and grows(), f"{pid}: pressed again: it plays again")
-        # switched off: it stops, its stream ends (hassmic closes the plugin stream: "audio: plugin stream closed"), and
-        # nothing more is written.  (The check looked for the stream's start, which the log had from the first: it held
-        # whatever came after; a review of hassmic efde36e, M4)
-        l0 = len(open(log, errors="replace").read())
-        fp.post(b, f"/api/plugins/{pid}/enable", "off")
-        check(fp.until(lambda: (fp.plug(b, pid) or {}).get("state") == "stopped") and fp.logged(log, "audio: plugin stream closed", l0), f"{pid}: switched off, it stops and its stream ends")
-        time.sleep(0.5); n = os.path.getsize(music); time.sleep(1)
-        check(os.path.getsize(music) == n, f"{pid}: ... and nothing more plays ({os.path.getsize(music) - n} bytes)")
+        ok = fp.until(lambda: (fp.plug(b, ID) or {}).get("state") == "running", 20)
+        check(ok, "installed with the button, it runs")
+        if not ok: return
+
+        # ---- no server: the search finds Lyrion, proposes it; the owner's click takes it
+        check(says("looking for one on the network") and fp.until(lambda: lms.asked > 0, 10), "no server entered: it searches (UDP 3483)")
+        check(says(f'found Lyrion "fake-lms" 9.2.0 at {LAN}: proposed'), f"Lyrion answered: proposed: {plog()[-2:]}")
+        p = fp.plug(b, ID) or {}
+        check([x.get("value") for x in p.get("proposals", [])] == [LAN], f"  on its card: {p.get('proposals')}")
+        st, r = fp.post(b, f"/api/plugins/{ID}/propose", f"take server {LAN}")
+        ok = st == 200 and fp.until(lambda: lms.helo is not None, 20)
+        check(ok, f"the owner takes it: the plugin starts again, links, HELO ({st} {r})")
+        if not ok: return
+
+        h = lms.helo or bytes(64); caps = h[36:].decode(errors="replace")
+        mac = ":".join(f"{x:02x}" for x in h[2:8])
+        check(h[0] == 12 and h[2] == 0x02, f"HELO: device 12, a locally administered id {mac}")
+        for c in ("Model=squeezelite", "AccuratePlayPoints=1", "MaxSampleRate=48000", ",flc", ",pcm", ",mp3", "ModelName=Echo (hassmic"):
+            check(c in caps, f"  capabilities have {c}")
+
+        lms.send("setd", b"\0")
+        check(fp.until(lambda: lms.names[-1:] == ["Echo Plug"]), f"setd 0 asked: the Echo's name ({lms.names})")
+        lms.send("setd", b"\0Kitchen\0")
+        check(fp.until(lambda: lms.names[-1:] == ["Kitchen"]) and says('named "Kitchen" in Lyrion'), "renamed in Lyrion: kept, and said back")
+
+        # ---- volume
+        echo_vol = b.state()["volume"]
+        lms.audg(77)
+        check(fp.until(lambda: [mac, ["mixer", "volume", str(echo_vol)]] in lms.rpcs), f"the link's first volume: the Echo's {echo_vol} to Lyrion ({lms.rpcs})")
+        lms.audg(47)
+        check(fp.until(lambda: (b.state() or {}).get("volume") == 47, 5), "Lyrion's volume 47 is the Echo's once it stays")
+        n_rpc = len(lms.rpcs)
+        for v in (40, 33, 25, 18, 10, 4): lms.audg(v); time.sleep(0.05)
+        lms.send("audg", struct.pack(">IIBBII", 0, 0, 1, 255, 0, 0)); time.sleep(0.05)
+        lms.audg(47); time.sleep(1.5)
+        check(b.state()["volume"] == 47 and len(lms.rpcs) == n_rpc, "a fade leaves the Echo's volume alone, nothing back to Lyrion")
+
+        # ---- PCM, then FLAC behind it: gapless
+        a = tone(440, 2.0); hd, fr = flac(tone(660, 2.0))
+        lms.streams["1"] = (a.tobytes(), {"Content-Type": "audio/L16"})
+        lms.streams["2"] = (hd + b"".join(fr), {"Content-Type": "audio/flac"})
+        lms.streams["3"] = (b"".join(fr[10:]), {"Content-Type": "audio/flac"})
+        ev0 = lms.n()
+        lms.strm(b"s", path=b"/stream?t=1")
+        for e in ("STMc", "STMs", "STMd", "DSCO"):
+            check(lms.wait(e, ev0) is not None, f"track 1 (PCM): {e}")
+        check(any(re.match(r"HTTP/1\.[01] 200 ", x) for x in lms.resp), "  RESP: the stream's header")
+        lms.strm(b"s", fmt=b"f", size=b"?", rate=b"?", ch=b"?", endian=b"?", path=b"/stream?t=2")
+        i1 = lms.wait("STMs", ev0); i2 = lms.wait("STMs", (i1 or 0) + 1, 8)
+        check(i2 is not None, "track 2 (FLAC): STMs as its first frames reach the speaker")
+        time.sleep(1.2)
+        with lms.lk: ts = [stat_fields(e[1]) for e in lms.events[i2 or 0:] if e[0] == "STMt"]
+        els = [e for _, e in ts]
+        check(len(els) >= 1 and els == sorted(els) and 300 < els[-1] <= 2100, f"STMt: track 2's elapsed time, growing: {els}")
+        check(lms.wait("STMu", ev0, 8) is not None, "both played out: STMu")
+        x = music_span(played(music))
+        check(abs(len(x) / RATE - 4.0) < 0.03, f"4 s of music (2 s PCM + 2 s FLAC): {len(x) / RATE:.3f} s")
+        check(freq_at(x, RATE // 2) == 440 and freq_at(x, int(RATE * 2.5)) == 660, "  440 Hz, then 660 Hz")
+        quiet = np.abs(x) < 50
+        runs = np.diff(np.flatnonzero(np.diff(np.concatenate([[0], quiet.astype(int), [0]]))))[::2] if quiet.any() else np.zeros(1)
+        check(runs.max() <= 3, f"  no gap at the join (longest quiet run {int(runs.max())} samples)")
+
+        # ---- FLAC from the middle; a 48 kHz WAV
+        ev0 = lms.n(); n0 = len(plog())
+        lms.strm(b"s", fmt=b"f", size=b"?", rate=b"?", ch=b"?", endian=b"?", path=b"/stream?t=3")
+        u = lms.wait("STMu", ev0, 8)
+        check(u is not None and says("from the middle", n0), f"FLAC from the middle of a file: played ({u}, {[e[0] for e in lms.events[ev0:]]})")
+        lms.streams["4"] = (wav(tone(880, 1.0, 48000), 48000), {"Content-Type": "audio/wav"})
+        ev0 = lms.n(); l0 = len(open(log).read())
+        lms.strm(b"s", fmt=b"p", size=b"?", rate=b"?", ch=b"?", endian=b"?", path=b"/stream?t=4")
+        check(lms.wait("STMu", ev0, 8) is not None and fp.logged(log, "plugin stream 48000 Hz", l0), "a WAV by its header: a stream at 48 kHz, played")
+
+        # ---- a station fetched directly: autostart 3, cont with the metadata interval, ICY titles to META
+        body = icy(tone(550, 3.0).tobytes(), 8192, "Radio Test - Song")
+        lms.streams["5"] = (body, {"Content-Type": "audio/L16", "icy-metaint": "8192"})
+        ev0 = lms.n()
+        lms.strm(b"s", autostart=b"3", fmt=b"p", path=b"/stream?t=5", host=OUT, port=8000)
+        check(fp.until(lambda: any("icy-metaint" in x for x in lms.resp), 8), "a station on the internet: its header to Lyrion (RESP)")
+        lms.send("cont", struct.pack(">IB", 8192, 0))
+        check(fp.until(lambda: any("Radio Test - Song" in m for m in lms.meta), 8), f"  cont: it plays, the title to Lyrion (META): {lms.meta[-1:]}")
+        check(fp.until(lambda: "Radio Test" in json.dumps(fp.plug(b, ID) or {}), 5), "  and on the plugin's card")
+        check(lms.wait("STMu", ev0, 10) is not None, "  played out")
+
+        # ---- a group's start: STMl, then strm u at a time in the player's jiffies
+        lms.streams["6"] = (tone(440, 3.0).tobytes(), {"Content-Type": "audio/L16"})
+        ev0 = lms.n()
+        lms.strm(b"s", autostart=b"0", path=b"/stream?t=6")
+        il = lms.wait("STMl", ev0)
+        check(il is not None, "autostart 0: STMl once buffered")
+        time.sleep(0.3)
+        check(lms.wait("STMs", ev0, 0.1) is None, "  and nothing plays before strm u")
+        jif = stat_fields(lms.events[il][1])[0] if il is not None else 0
+        t_u = time.monotonic()
+        lms.strm(b"u", arg=(jif + 1000) & 0xffffffff)
+        check(lms.wait("STMr", ev0) is not None, "  strm u: STMr")
+        i_s = lms.wait("STMs", ev0, 3)
+        took = lms.events[i_s][2] - t_u if i_s is not None else -1
+        check(0.3 < took < 1.2, f"  it starts at the time it was given: {took:.2f} s after strm u")
+
+        # ---- pause, and the action button through JSON-RPC
+        time.sleep(0.3)
+        n_rpc = len(lms.rpcs); proc.send_signal(signal.SIGUSR2)
+        check(fp.until(lambda: [mac, ["pause", "1"]] in lms.rpcs[n_rpc:]), "the action button while it plays: Lyrion asked to pause")
+        ev0 = lms.n(); lms.strm(b"p", arg=0)
+        check(lms.wait("STMp", ev0) is not None and fp.until(lambda: (fp.plug(b, ID) or {}).get("music") == "paused"), "strm p: STMp, its card says paused")
+        n_rpc = len(lms.rpcs); proc.send_signal(signal.SIGUSR2)
+        check(fp.until(lambda: [mac, ["pause", "0"]] in lms.rpcs[n_rpc:]), "pressed again: Lyrion asked to play")
+        lms.strm(b"u", arg=0)
+        check(lms.wait("STMr", ev0) is not None and fp.until(lambda: (fp.plug(b, ID) or {}).get("music") == "playing"), "strm u: STMr, playing")
+        ev0 = lms.n(); l0 = len(open(log).read()); lms.strm(b"q")
+        check(lms.wait("STMf", ev0) is not None and fp.logged(log, "audio: plugin stream closed", l0), "strm q: STMf, its stream closed")
+        lms.strm(b"t", arg=0x12345678)
+        it = lms.wait("STMt", ev0)
+        check(it is not None and lms.events[it][1][47:51] == struct.pack(">I", 0x12345678), "strm t: STMt with the server's stamp")
+
+        # ---- off: the link goes
+        c0 = lms.closed
+        fp.post(b, f"/api/plugins/{ID}/enable", "off")
+        check(fp.until(lambda: lms.closed > c0, 8), "switched off: the link closed")
     finally:
         proc.terminate()
         try: proc.wait(5)
         except subprocess.TimeoutExpired: proc.kill()
-        leftovers(state)
+        mark = f"HASSMIC_STATE={state}".encode()
+        for p in os.listdir("/proc"):
+            if not p.isdigit() or int(p) == os.getpid(): continue
+            try:
+                if mark in open(f"/proc/{p}/environ", "rb").read().split(b"\0"): os.kill(int(p), signal.SIGKILL)
+            except OSError: pass
     if check.failed:
-        print("---- log"); print(open(log, errors="replace").read()[-6000:])
+        print("---- log"); print(open(log, errors="replace").read()[-8000:])
     shutil.rmtree(top)
 
 
-def leftovers(state):
-    """nothing of this run stays behind: the launcher, a plugin, a hassmic that did not end (each has this run's
-    HASSMIC_STATE in its environment)"""
-    mark = f"HASSMIC_STATE={state}".encode()
-    for p in os.listdir("/proc"):
-        if not p.isdigit() or int(p) == os.getpid(): continue
-        try:
-            if mark in open(f"/proc/{p}/environ", "rb").read().split(b"\0"): os.kill(int(p), signal.SIGKILL)
-        except OSError: pass
-
-
 def main():
-    srv = Server(LAN)
-    builds = [(ID, f"{HERE}/build/{ID}-host", f"{HERE}/manifest.json", True),
-              (f"{ID}-rs", f"{HERE}/build/{ID}-rs-host", f"{HERE}/build/{ID}-rs.json", False)]
-    only = sys.argv[1:]
-    failed = False
-    for pid, program, manifest, log_rate in builds:
-        if only and pid not in only: continue
-        check.failed = False
-        with srv.lk: srv.got.clear()
-        scenario(pid, program, manifest, srv, log_rate)
-        print(f"{pid}: " + ("FAILED" if check.failed else "all passed"))
-        failed = failed or check.failed
-    for pid, program, manifest in ((TONE, f"{HERE}/build/{TONE}-host", f"{HERE}/tone/manifest.json"),
-                                   (f"{TONE}-rs", f"{HERE}/build/{TONE}-rs-host", f"{HERE}/build/{TONE}-rs.json")):
-        if only and pid not in only: continue
-        check.failed = False
-        tone_scenario(pid, program, manifest)
-        print(f"{pid}: " + ("FAILED" if check.failed else "all passed"))
-        failed = failed or check.failed
-    sys.exit(1 if failed else 0)
+    check.failed = False
+    scenario(Lyrion())
+    print(f"{ID}: " + ("FAILED" if check.failed else "all passed"))
+    sys.exit(1 if check.failed else 0)
 
 
 if __name__ == "__main__":
@@ -334,7 +372,7 @@ if __name__ == "__main__":
         os.environ["HASSMIC_NETNS_DONE"] = "1"
         os.execvp("unshare", run.netns([sys.executable, os.path.abspath(__file__)] + sys.argv[1:], peer=True))
     try: main()
-    finally:                                    # the other host's socket and its folder (run.netns made them)
+    finally:
         d = os.path.dirname(os.environ.get("HASSMIC_PEER_SOCK", "")) if reachable() else ""
         if d and os.path.basename(d).startswith("hassmic-peer."):
             for f in os.listdir(d): os.unlink(os.path.join(d, f))
