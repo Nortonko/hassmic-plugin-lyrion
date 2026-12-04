@@ -79,7 +79,7 @@ Lyrion and from the button, and the link's end. It has also been run against a r
 
 A tag `v<version>` (the manifest's `version`) makes the release on GitHub Actions: built, signed with the author
 key, attested and published as `lyrion-<version>.hmp`. The key's fingerprint, which an Echo shows for a package
-installed from a file: *published with the first release*.
+installed from a file: **`8e83 9f14 5a9d 18ac`**.
 
 ## Licence
 
